@@ -163,3 +163,6 @@ button:hover {
     margin: 0;
     padding: 0 20px;
 }
+.body {
+    background-color: lightblue !important;
+}
