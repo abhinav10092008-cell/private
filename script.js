@@ -41,6 +41,18 @@ let unsubscribePresence = null;
 let activeMessageDocs = [];
 
 let logoutInProgress = false;
+function getSessionId() {
+    let id = sessionStorage.getItem("privateChatSessionId");
+
+    if (!id) {
+        id = crypto.randomUUID();
+        sessionStorage.setItem("privateChatSessionId", id);
+    }
+
+    return id;
+}
+
+let currentSessionId = getSessionId();
 
 const messagesRef = collection(db, "messages");
 
@@ -115,7 +127,7 @@ function stopListeners() {
 
 // Hide messages only for one account.
 // Messages are NOT globally deleted.
-async function clearChatsForAccount(uid) {
+async function clearChatsForSession(uid, sessionId) {
 
     if (!isAllowed(uid)) return;
 
@@ -126,11 +138,16 @@ async function clearChatsForAccount(uid) {
 
     const snapshot = await getDocs(chatQuery);
 
-    const operations = snapshot.docs
-        .filter(item => {
-            const deletedFor = item.data().deletedFor || [];
-            return !deletedFor.includes(uid);
-        })
+    const operations = snapshot.docs.map(item => {
+
+        return updateDoc(item.ref, {
+            deletedForSessions: arrayUnion(sessionId)
+        });
+
+    });
+
+    await Promise.all(operations);
+}
         .map(item => {
             return updateDoc(item.ref, {
                 deletedFor: arrayUnion(uid)
@@ -282,6 +299,7 @@ async function handleAuthState(user) {
 
     // Load messages without deleting anything
     loadMessages(user.uid);
+    
 }
 
 // Initialize authentication
@@ -335,9 +353,12 @@ function loadMessages(uid) {
                     id: item.id,
                     ...item.data()
                 }))
-                .filter(message => {
-                    return !(message.deletedFor || []).includes(uid);
-                });
+          .filter(message => {
+    const deletedSessions =
+        message.deletedForSessions || [];
+
+    return !deletedSessions.includes(currentSessionId);
+});
 
             chatMessages.sort((a, b) => {
 
@@ -515,13 +536,41 @@ logoutBtn.addEventListener("click", async () => {
     if (!currentUser || logoutInProgress) return;
 
     const uid = currentUser.uid;
+    const sessionId = currentSessionId;
 
     logoutInProgress = true;
     logoutBtn.disabled = true;
 
-    let logoutError = null;
-
     try {
+
+        // Delete only this session's visible chats
+        await clearChatsForSession(uid, sessionId);
+
+        stopListeners();
+
+        // Clear this session's local data
+        messages.replaceChildren();
+
+        // Logout this authentication session
+        await signOut(auth);
+
+        sessionStorage.removeItem("privateChatSessionId");
+
+        clearLoginFields();
+
+    } catch (error) {
+
+        console.error("Logout error:", error);
+
+        alert("Logout failed. Please try again.");
+
+    } finally {
+
+        logoutInProgress = false;
+        logoutBtn.disabled = false;
+
+    }
+});
 
         // Hide messages only for the logging-out account
         await clearChatsForAccount(uid);
@@ -575,9 +624,6 @@ logoutBtn.addEventListener("click", async () => {
 });
 
 // Refresh and tab close cleanup
-window.addEventListener("pagehide", () => {
-    clearVisibleChatsOnPageExit();
-});
 
 // Network status
 window.addEventListener("online", () => {
