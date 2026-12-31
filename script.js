@@ -23,7 +23,7 @@ import {
     getDocs
 } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js";
 
-// Authorized accounts
+// Only two authorized accounts
 const FIRST_USER_UID = "KPhemjIkflZLtVXD06O1jo9Sn0I2";
 const SECOND_USER_UID = "ul30qptPLQRTuGfTFjUL1Dpp1fS2";
 
@@ -38,10 +38,13 @@ const logoutBtn = document.getElementById("logoutBtn");
 let currentUser = null;
 let unsubscribeMessages = null;
 let unsubscribePresence = null;
-
 let activeMessageDocs = [];
 
-// Last online display
+let logoutInProgress = false;
+
+const messagesRef = collection(db, "messages");
+
+// Presence display
 const presenceStatus = document.createElement("div");
 
 presenceStatus.style.cssText = `
@@ -52,7 +55,20 @@ presenceStatus.style.cssText = `
 
 chatSection.insertBefore(presenceStatus, chatSection.firstChild);
 
-// Format time
+// Check authorized UID
+function isAllowed(uid) {
+    return uid === FIRST_USER_UID ||
+           uid === SECOND_USER_UID;
+}
+
+// Get other account UID
+function getOtherUid(uid) {
+    return uid === FIRST_USER_UID
+        ? SECOND_USER_UID
+        : FIRST_USER_UID;
+}
+
+// Format message time
 function formatTime(timestamp) {
     if (!timestamp?.toDate) return "";
 
@@ -64,7 +80,9 @@ function formatTime(timestamp) {
 
 // Format last online
 function formatLastOnline(timestamp) {
-    if (!timestamp?.toDate) return "Last online unavailable";
+    if (!timestamp?.toDate) {
+        return "Last online unavailable";
+    }
 
     return "Last online: " +
         timestamp.toDate().toLocaleString([], {
@@ -80,7 +98,7 @@ function clearLoginFields() {
     errorMessage.textContent = "";
 }
 
-// Stop listeners
+// Stop Firebase listeners
 function stopListeners() {
     if (unsubscribeMessages) {
         unsubscribeMessages();
@@ -95,61 +113,59 @@ function stopListeners() {
     activeMessageDocs = [];
 }
 
-// Hide chats only for the specified account
+// Hide messages only for one account.
+// Messages are NOT globally deleted.
 async function clearChatsForAccount(uid) {
 
-    if (![FIRST_USER_UID, SECOND_USER_UID].includes(uid)) {
-        return;
-    }
+    if (!isAllowed(uid)) return;
 
     const chatQuery = query(
-        collection(db, "messages"),
+        messagesRef,
         where("participants", "array-contains", uid)
     );
 
     const snapshot = await getDocs(chatQuery);
 
-    const operations = snapshot.docs.map(messageDoc => {
-        return updateDoc(
-            doc(db, "messages", messageDoc.id),
-            {
+    const operations = snapshot.docs
+        .filter(item => {
+            const deletedFor = item.data().deletedFor || [];
+            return !deletedFor.includes(uid);
+        })
+        .map(item => {
+            return updateDoc(item.ref, {
                 deletedFor: arrayUnion(uid)
-            }
-        );
-    });
+            });
+        });
 
     await Promise.all(operations);
 }
 
-// Best-effort cleanup when a page is closed or refreshed
+// Best-effort cleanup on refresh or tab close.
+// Only the currently logged-in account is affected.
 function clearVisibleChatsOnPageExit() {
 
     if (!currentUser) return;
 
     const uid = currentUser.uid;
 
-    if (![FIRST_USER_UID, SECOND_USER_UID].includes(uid)) {
-        return;
-    }
+    if (!isAllowed(uid)) return;
 
-    // Firestore writes are initiated before the page exits.
-    // Browser shutdown cannot guarantee their completion.
-    activeMessageDocs.forEach(messageDoc => {
+    activeMessageDocs.forEach(item => {
 
-        updateDoc(
-            doc(db, "messages", messageDoc.id),
-            {
-                deletedFor: arrayUnion(uid)
-            }
-        ).catch(error => {
+        const deletedFor = item.data().deletedFor || [];
+
+        if (deletedFor.includes(uid)) return;
+
+        updateDoc(item.ref, {
+            deletedFor: arrayUnion(uid)
+        }).catch(error => {
             console.error("Page exit cleanup error:", error);
         });
-
     });
 }
 
 // Login
-loginForm.addEventListener("submit", async (event) => {
+loginForm.addEventListener("submit", async event => {
 
     event.preventDefault();
 
@@ -159,17 +175,28 @@ loginForm.addEventListener("submit", async (event) => {
     errorMessage.textContent = "Logging in...";
 
     try {
-        await signInWithEmailAndPassword(auth, email, password);
+
+        const credential = await signInWithEmailAndPassword(
+            auth,
+            email,
+            password
+        );
+
+        if (!isAllowed(credential.user.uid)) {
+            await signOut(auth);
+            errorMessage.textContent = "This account is not allowed.";
+        }
 
     } catch (error) {
+
         errorMessage.textContent =
-            "Login failed. Check your details.";
+            "Login failed. Check your login details.";
 
         console.error("Login error:", error);
     }
 });
 
-// Authentication status
+// Authentication state
 async function handleAuthState(user) {
 
     stopListeners();
@@ -189,20 +216,20 @@ async function handleAuthState(user) {
         return;
     }
 
-    if (![FIRST_USER_UID, SECOND_USER_UID].includes(user.uid)) {
+    if (!isAllowed(user.uid)) {
 
         await signOut(auth);
+        errorMessage.textContent = "This account is not allowed.";
+
         return;
     }
 
     loginSection.hidden = true;
     chatSection.hidden = false;
 
-    const otherUid = user.uid === FIRST_USER_UID
-        ? SECOND_USER_UID
-        : FIRST_USER_UID;
+    const otherUid = getOtherUid(user.uid);
 
-    // Mark current user online
+    // Mark this account online
     try {
 
         await setDoc(
@@ -219,7 +246,7 @@ async function handleAuthState(user) {
 
     if (!currentUser || currentUser.uid !== user.uid) return;
 
-    // Listen to other user's online status
+    // Watch other account presence
     unsubscribePresence = onSnapshot(
         doc(db, "users", otherUid),
 
@@ -253,11 +280,12 @@ async function handleAuthState(user) {
         }
     );
 
+    // Load messages without deleting anything
     loadMessages(user.uid);
 }
 
-// Start Firebase authentication with session persistence
-async function initializeApp() {
+// Initialize authentication
+async function initializeAuthentication() {
 
     try {
 
@@ -267,9 +295,11 @@ async function initializeApp() {
         );
 
         onAuthStateChanged(auth, user => {
+
             handleAuthState(user).catch(error => {
                 console.error("Authentication state error:", error);
             });
+
         });
 
     } catch (error) {
@@ -281,13 +311,13 @@ async function initializeApp() {
     }
 }
 
-initializeApp();
+initializeAuthentication();
 
 // Load messages
 function loadMessages(uid) {
 
     const chatQuery = query(
-        collection(db, "messages"),
+        messagesRef,
         where("participants", "array-contains", uid)
     );
 
@@ -300,11 +330,10 @@ function loadMessages(uid) {
 
             messages.replaceChildren();
 
-            // Hide messages cleared by this particular account
             const chatMessages = snapshot.docs
-                .map(messageDoc => ({
-                    id: messageDoc.id,
-                    ...messageDoc.data()
+                .map(item => ({
+                    id: item.id,
+                    ...item.data()
                 }))
                 .filter(message => {
                     return !(message.deletedFor || []).includes(uid);
@@ -318,9 +347,7 @@ function loadMessages(uid) {
                 return timeA - timeB;
             });
 
-            const otherUid = uid === FIRST_USER_UID
-                ? SECOND_USER_UID
-                : FIRST_USER_UID;
+            const otherUid = getOtherUid(uid);
 
             chatMessages.forEach(message => {
 
@@ -332,19 +359,21 @@ function loadMessages(uid) {
                     padding: 10px 12px 6px;
                     margin: 10px 0;
                     border-radius: 12px;
-                    background: ${message.senderId === uid
-                        ? "#4f46e5"
-                        : "#374151"};
-                    margin-left: ${message.senderId === uid
-                        ? "auto"
-                        : "0"};
+                    background: ${
+                        message.senderId === uid
+                            ? "#4f46e5"
+                            : "#374151"
+                    };
+                    margin-left: ${
+                        message.senderId === uid ? "auto" : "0"
+                    };
                     overflow-wrap: anywhere;
                     color: white;
                 `;
 
                 const textElement = document.createElement("div");
 
-                textElement.textContent = message.text;
+                textElement.textContent = message.text || "";
 
                 textElement.style.cssText = `
                     font-size: 14px;
@@ -376,7 +405,6 @@ function loadMessages(uid) {
                 if (message.senderId === uid) {
 
                     const readBy = message.readBy || [];
-
                     const isRead = readBy.includes(otherUid);
 
                     const ticks = document.createElement("span");
@@ -386,7 +414,9 @@ function loadMessages(uid) {
                     ticks.style.cssText = `
                         font-size: 13px;
                         font-weight: bold;
-                        color: ${isRead ? "#38bdf8" : "#d1d5db"};
+                        color: ${
+                            isRead ? "#38bdf8" : "#d1d5db"
+                        };
                     `;
 
                     meta.appendChild(ticks);
@@ -415,6 +445,14 @@ function loadMessages(uid) {
 
             messages.scrollTop = messages.scrollHeight;
 
+            const status =
+                document.getElementById("connectionStatus");
+
+            if (status) {
+                status.textContent = navigator.onLine
+                    ? "Connected"
+                    : "Offline — messages may not send";
+            }
         },
 
         error => {
@@ -436,24 +474,25 @@ messageForm.addEventListener("submit", async event => {
 
     event.preventDefault();
 
-    if (!currentUser) return;
+    if (!currentUser || !isAllowed(currentUser.uid)) return;
 
     const input = document.getElementById("messageInput");
     const text = input.value.trim();
 
     if (!text) return;
 
-    const otherUid = currentUser.uid === FIRST_USER_UID
-        ? SECOND_USER_UID
-        : FIRST_USER_UID;
+    const otherUid = getOtherUid(currentUser.uid);
 
     try {
 
-        await addDoc(collection(db, "messages"), {
+        await addDoc(messagesRef, {
 
             text: text,
             senderId: currentUser.uid,
-            participants: [currentUser.uid, otherUid],
+            participants: [
+                currentUser.uid,
+                otherUid
+            ],
             readBy: [],
             deletedFor: [],
             createdAt: serverTimestamp()
@@ -473,16 +512,27 @@ messageForm.addEventListener("submit", async event => {
 // Logout
 logoutBtn.addEventListener("click", async () => {
 
-    if (!currentUser) return;
+    if (!currentUser || logoutInProgress) return;
 
     const uid = currentUser.uid;
 
+    logoutInProgress = true;
     logoutBtn.disabled = true;
+
+    let logoutError = null;
 
     try {
 
-        // Delete only this account's view of the chats
+        // Hide messages only for the logging-out account
         await clearChatsForAccount(uid);
+
+    } catch (error) {
+
+        logoutError = error;
+        console.error("Chat cleanup error:", error);
+    }
+
+    try {
 
         // Update only this account's presence
         await setDoc(
@@ -494,28 +544,48 @@ logoutBtn.addEventListener("click", async () => {
             { merge: true }
         );
 
-        stopListeners();
+    } catch (error) {
+
+        console.error("Presence logout error:", error);
+    }
+
+    stopListeners();
+
+    try {
 
         await signOut(auth);
 
-        // Clear both login fields
+        messages.replaceChildren();
         clearLoginFields();
 
     } catch (error) {
 
         console.error("Logout error:", error);
-
-        alert("Logout could not be completed. Please try again.");
+        alert("Logout failed. Please try again.");
 
     } finally {
 
+        logoutInProgress = false;
         logoutBtn.disabled = false;
+    }
+
+    if (logoutError) {
+        console.error("Some chat cleanup operations failed.");
     }
 });
 
 // Refresh and tab close cleanup
 window.addEventListener("pagehide", () => {
-
     clearVisibleChatsOnPageExit();
+});
 
+// Network status
+window.addEventListener("online", () => {
+    const status = document.getElementById("connectionStatus");
+    if (status) status.textContent = "Connected";
+});
+
+window.addEventListener("offline", () => {
+    const status = document.getElementById("connectionStatus");
+    if (status) status.textContent = "Offline — messages may not send";
 });
